@@ -168,6 +168,12 @@ def scores(dataset, actual, predicted):
     }
 
 
+def predict_split(dataset, factory, spec, train, evaluation):
+    x_train, x_eval = feature_pair(dataset, train, evaluation, spec.features)
+    model = factory(**spec.params).fit(x_train, dataset.y[train])
+    return model.predict(x_eval)
+
+
 def evaluate(dataset, sklearn_model, own_model, baseline, candidates):
     """Выбирает настройки по CV, затем считает тестовые метрики четырёх вариантов."""
     primary = "Macro-F1" if dataset.classification else "MAE, мин"
@@ -175,16 +181,11 @@ def evaluate(dataset, sklearn_model, own_model, baseline, candidates):
     validation = []
     rows = []
 
-    def fit_predict(factory, spec, train, evaluation):
-        x_train, x_eval = feature_pair(dataset, train, evaluation, spec.features)
-        model = factory(**spec.params).fit(x_train, dataset.y[train])
-        return model.predict(x_eval)
-
     with threadpool_limits(limits=2):
         for spec in specs:
             fold_scores = [
                 scores(
-                    dataset, dataset.y[val], fit_predict(sklearn_model, spec, train, val),
+                    dataset, dataset.y[val], predict_split(dataset, sklearn_model, spec, train, val),
                 )[primary]
                 for train, val in dataset.folds
             ]
@@ -198,11 +199,11 @@ def evaluate(dataset, sklearn_model, own_model, baseline, candidates):
         best_index = cv["Среднее CV"].idxmax() if dataset.classification else cv["Среднее CV"].idxmin()
         best = specs[best_index]
         for implementation, factory in [("sklearn", sklearn_model), ("Своя", own_model)]:
-            baseline_prediction = fit_predict(factory, baseline, dataset.train, dataset.test)
+            baseline_prediction = predict_split(dataset, factory, baseline, dataset.train, dataset.test)
             for variant, spec in [("Базовый", baseline), ("После CV", best)]:
                 predicted = baseline_prediction
                 if spec is not baseline:
-                    predicted = fit_predict(factory, spec, dataset.train, dataset.test)
+                    predicted = predict_split(dataset, factory, spec, dataset.train, dataset.test)
                 rows.append({
                     "Реализация": implementation, "Вариант": variant, "Настройки": spec.name,
                     **scores(dataset, dataset.y[dataset.test], predicted),
