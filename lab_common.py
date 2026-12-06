@@ -53,6 +53,18 @@ class Dataset:
         return self.task == "classification"
 
 
+def anuran_folds(labels, groups, rows, seed):
+    rng = np.random.default_rng(seed)
+    species_labels, recordings = labels[rows], groups[rows]
+    first_groups = []
+    for species in np.unique(species_labels):
+        ids = np.unique(recordings[species_labels == species])
+        first_groups.extend(rng.permutation(ids)[: (len(ids) + 1) // 2])
+    in_first_fold = np.isin(recordings, first_groups)
+    first, second = rows[in_first_fold], rows[~in_first_fold]
+    return (second, first), (first, second)
+
+
 def load_anuran():
     with ZipFile(BytesIO(download("anuran.zip"))) as archive:
         csv_name = next(
@@ -72,25 +84,15 @@ def load_anuran():
         raise ValueError("A recording must belong to exactly one species")
 
     test_rng = np.random.default_rng(SEED)
-    fold_rng = np.random.default_rng(SEED + 1)
     test_groups = []
-    validation_groups = [[], []]
     for _, per_species in records.groupby("Species")["RecordID"]:
         ids = np.sort(per_species)
         if len(ids) < 3:
             raise ValueError("Two grouped CV folds and a held-out recording require three recordings per species")
-        test_id = test_rng.choice(ids)
-        test_groups.append(test_id)
-        cv_groups = fold_rng.permutation(ids[ids != test_id])
-        for fold, subset in zip(validation_groups, np.array_split(cv_groups, 2), strict=True):
-            fold.extend(subset)
+        test_groups.append(test_rng.choice(ids))
     test = np.flatnonzero(np.isin(groups, test_groups))
     train = np.flatnonzero(~np.isin(groups, test_groups))
-    folds = tuple(
-        (np.flatnonzero(np.isin(groups, validation_groups[1 - index])),
-         np.flatnonzero(np.isin(groups, validation_groups[index])))
-        for index in range(2)
-    )
+    folds = anuran_folds(y, groups, train, SEED + 1)
     return Dataset("classification", features, y, train, test, folds, groups)
 
 
@@ -118,9 +120,31 @@ def delivery_numbers(frame, feature_set):
     return numeric
 
 
+def anuran_distances(train, evaluation, labels, groups):
+    scaler = StandardScaler()
+    train = scaler.fit_transform(train)
+    evaluation = scaler.transform(evaluation)
+    if groups is None:
+        centers = [train[labels == species].mean(axis=0) for species in np.unique(labels)]
+    else:
+        # Усредняем фрагменты каждой записи, затем даём записям одного вида равный вес.
+        recordings, first = np.unique(groups, return_index=True)
+        averages = np.array([train[groups == record].mean(axis=0) for record in recordings])
+        record_labels = labels[first]
+        centers = [averages[record_labels == species].mean(axis=0) for species in np.unique(labels)]
+    prototypes = np.array(centers)
+    return (
+        np.linalg.norm(train[:, None, :] - prototypes, axis=2),
+        np.linalg.norm(evaluation[:, None, :] - prototypes, axis=2),
+    )
+
+
 def feature_pair(dataset, train_rows, eval_rows, feature_set):
     train, evaluation = dataset.x.iloc[train_rows], dataset.x.iloc[eval_rows]
     if dataset.classification:
+        if feature_set in {"class_prototypes", "record_prototypes"}:
+            groups = dataset.groups[train_rows] if feature_set == "record_prototypes" else None
+            return anuran_distances(train, evaluation, dataset.y[train_rows], groups)
         if feature_set == "quadratic":
             polynomial = PolynomialFeatures(degree=2, include_bias=False)
             train, evaluation = polynomial.fit_transform(train), polynomial.transform(evaluation)
